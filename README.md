@@ -1,5 +1,7 @@
 # SCU Schedule Parser
 
+声明：这是一个 99.99% 由大模型生成的项目。
+
 📱 一款 Android 课程表解析工具，可将教务系统课程表导入到系统日历。
 
 ![Android](https://img.shields.io/badge/Android-7.0+-green.svg)
