@@ -5,6 +5,7 @@ import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Bundle
@@ -16,6 +17,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.Space
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,11 +25,15 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -38,10 +44,13 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.material3.LocalTextStyle
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
@@ -55,6 +64,8 @@ import com.kzk.scuscheduleparser.parser.CourseJsonParser
 import com.kzk.scuscheduleparser.provider.ScUAutoCalendarProvider
 import com.kzk.scuscheduleparser.model.Course
 import com.kzk.scuscheduleparser.data.LocalDataManager
+import com.kzk.scuscheduleparser.model.Semester
+import com.kzk.scuscheduleparser.parser.SemesterHtmlParser
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -71,6 +82,7 @@ class MainActivity : ComponentActivity() {
 // 登录 URL 常量
 const val LOGIN_URL = "http://zhjw.scu.edu.cn/login"
 const val COURSE_API_URL = "http://zhjw.scu.edu.cn/student/courseSelect/thisSemesterCurriculum/ajaxStudentSchedule/callback"
+const val SEMESTER_URL = "http://zhjw.scu.edu.cn/student/courseSelect/calendarSemesterCurriculum/index"
 
 // 4 步走的主界面
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,7 +93,7 @@ fun MainScreen() {
     val titles = listOf("开始", "登录", "设置", "确认")
     val coroutineScope = rememberCoroutineScope()
     val context = LocalContext.current
-    
+
     // 数据持久化管理
     val localDataManager = remember { LocalDataManager(context) }
 
@@ -92,9 +104,15 @@ fun MainScreen() {
 
     // 设置 - 第一周周一的日期 - 从持久化存储恢复
     var firstWeekMonday by remember { mutableStateOf(localDataManager.getFirstWeekMonday()) }
-    
+
     // 设置 - 培养方案代码 - 从持久化存储恢复
     var planCode by remember { mutableStateOf(localDataManager.getPlanCode()) }
+
+    // 设置 - 学期列表和选中的学期
+    var semesterList by remember { mutableStateOf<List<Semester>>(localDataManager.getSemesterList()) }
+    var selectedSemester by remember { mutableStateOf<Semester?>(localDataManager.getSelectedSemester()) }
+    var isLoadingSemesters by remember { mutableStateOf(false) }
+    var semestersError by remember { mutableStateOf<String?>(null) }
 
     // 课程数据
     var courseJson by remember { mutableStateOf<String?>(null) }
@@ -154,6 +172,10 @@ fun MainScreen() {
                     isLoggedIn = isLoggedIn,
                     firstWeekMonday = firstWeekMonday,
                     planCode = planCode ?: "",
+                    semesterList = semesterList,
+                    selectedSemester = selectedSemester,
+                    isLoadingSemesters = isLoadingSemesters,
+                    semestersError = semestersError,
                     onFirstWeekMondayChange = {
                         firstWeekMonday = it
                         // 持久化保存
@@ -163,7 +185,38 @@ fun MainScreen() {
                         planCode = it
                         // 持久化保存
                         localDataManager.savePlanCode(it)
-                    }
+                    },
+                    onSemesterSelected = { semester ->
+                        selectedSemester = semester
+                        planCode = semester.value
+                        // 持久化保存
+                        localDataManager.saveSelectedSemester(semester)
+                    },
+                    onFetchSemesters = { cookies, onSuccess, onError ->
+                        isLoadingSemesters = true
+                        semestersError = null
+                        fetchSemesterList(
+                            cookies = cookies,
+                            onSuccess = { semesters ->
+                                semesterList = semesters
+                                isLoadingSemesters = false
+                                // 如果还没有选中的学期，默认选中第一个
+                                if (selectedSemester == null && semesters.isNotEmpty()) {
+                                    val firstSemester = semesters.first()
+                                    selectedSemester = firstSemester
+                                    planCode = firstSemester.value
+                                    localDataManager.saveSelectedSemester(firstSemester)
+                                }
+                                onSuccess(semesters)
+                            },
+                            onError = { error ->
+                                isLoadingSemesters = false
+                                semestersError = error
+                                onError(error)
+                            }
+                        )
+                    },
+                    cookies = savedCookies
                 )
                 3 -> ConfirmStep(
                     isLoggedIn = isLoggedIn,
@@ -246,7 +299,7 @@ fun IntroductionStep() {
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "• 一键登录教务系统",
+                    text = "• 一键登录教务系统(不知道为什么不能用统一身份验证 issues welcome)",
                     fontSize = 14.sp
                 )
                 Text(
@@ -258,8 +311,18 @@ fun IntroductionStep() {
 //                    fontSize = 14.sp
 //                )
                 Text(
-                    text = "• FULL VIBE CODING AND NO SUPPORT!!!!",
+                    text = "• 全 Vibe Coding, 作者无基础...",
                     fontSize = 14.sp
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "项目地址: https://github.com/shirakaze114/scu-schedule-app",
+                    fontSize = 10.sp,
+                    modifier = Modifier.clickable {
+                        val url = "https://github.com/shirakaze114/scu-schedule-app"
+                        val intent = Intent(Intent.ACTION_VIEW, url.toUri())
+                        context.startActivity(intent)
+                    }
                 )
             }
         }
@@ -345,10 +408,10 @@ fun LoginStep(onLoginSuccess: (String) -> Unit) {
                     settings.javaScriptCanOpenWindowsAutomatically = true
                     settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
                     settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
-                    
+
                     // 接受第三方 Cookie（统一身份验证需要）
                     CookieManager.getInstance().acceptThirdPartyCookies(this)
-                    
+
                     // 设置 WebViewClient
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
@@ -366,7 +429,7 @@ fun LoginStep(onLoginSuccess: (String) -> Unit) {
                             super.onPageFinished(view, url)
                             isLoading = false
                             loginStatus = "请在下方完成登录 不知道为什么不能用统一身份验证..."
-                            
+
                             // 检查是否登录成功 - 检测特定元素（参考 selenium_courses.py）
                             view?.evaluateJavascript(
                                 """(function() {
@@ -376,11 +439,11 @@ fun LoginStep(onLoginSuccess: (String) -> Unit) {
                             ) { result ->
                                 if (result == "\"logged_in\"") {
                                     loginStatus = "检测到登录成功标识，登录成功！"
-                                    
+
                                     // 获取 cookies 并构造 cookie header
                                     val cookieManager = CookieManager.getInstance()
                                     val cookies = cookieManager.getCookie("http://zhjw.scu.edu.cn")
-                                    
+
                                     if (cookies != null && cookies.isNotEmpty()) {
                                         // 构造类似 requests 的 Cookie header
                                         onLoginSuccess(cookies)
@@ -448,15 +511,24 @@ fun LoginStep(onLoginSuccess: (String) -> Unit) {
 }
 
 // 第 2 页：设置页
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsStep(
     isLoggedIn: Boolean,
     firstWeekMonday: LocalDate?,
     planCode: String,
+    semesterList: List<Semester>,
+    selectedSemester: Semester?,
+    isLoadingSemesters: Boolean,
+    semestersError: String?,
     onFirstWeekMondayChange: (LocalDate) -> Unit,
-    onPlanCodeChange: (String) -> Unit
+    onPlanCodeChange: (String) -> Unit,
+    onSemesterSelected: (Semester) -> Unit,
+    onFetchSemesters: (String, (List<Semester>) -> Unit, (String) -> Unit) -> Unit,
+    cookies: String?
 ) {
     var showDatePicker by remember { mutableStateOf(false) }
+    var semesterDropdownExpanded by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -487,6 +559,124 @@ fun SettingsStep(
 
         Spacer(modifier = Modifier.height(24.dp))
 
+        // 获取学期列表按钮/加载状态
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 8.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(16.dp)
+            ) {
+                Text(
+                    text = "学期列表",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (isLoadingSemesters) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(24.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "正在获取学期列表...",
+                            fontSize = 14.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else if (semestersError != null) {
+                    Text(
+                        text = "加载失败：$semestersError",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            cookies?.let { c ->
+                                onFetchSemesters(c, {}, {})
+                            }
+                        }
+                    ) {
+                        Text("重试")
+                    }
+                } else if (semesterList.isEmpty()) {
+                    Text(
+                        text = "点击按钮获取学期列表",
+                        fontSize = 14.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            cookies?.let { c ->
+                                onFetchSemesters(c, {}, {})
+                            }
+                        }
+                    ) {
+                        Text("获取学期列表")
+                    }
+                } else {
+                    // 学期选择下拉框
+                    ExposedDropdownMenuBox(
+                        expanded = semesterDropdownExpanded,
+                        onExpandedChange = { semesterDropdownExpanded = it }
+                    ) {
+                        OutlinedTextField(
+                            value = selectedSemester?.displayName ?: "请选择学期",
+                            onValueChange = {},
+                            readOnly = true,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .menuAnchor(MenuAnchorType.PrimaryNotEditable),
+                            label = { Text("选择学期") },
+                            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = semesterDropdownExpanded) }
+                        )
+                        ExposedDropdownMenu(
+                            expanded = semesterDropdownExpanded,
+                            onDismissRequest = { semesterDropdownExpanded = false }
+                        ) {
+                            semesterList.forEach { semester ->
+                                DropdownMenuItem(
+                                    text = { Text(semester.displayName) },
+                                    onClick = {
+                                        onSemesterSelected(semester)
+                                        semesterDropdownExpanded = false
+                                    },
+                                    leadingIcon = {
+                                        if (semester.value == selectedSemester?.value) {
+                                            Icon(
+                                                Icons.Filled.Check,
+                                                contentDescription = "Selected",
+                                                tint = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Text(
+                        text = "当前选中：${selectedSemester?.value ?: "未选择"}",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+
         // 第一周周一的日期卡片
         Card(
             modifier = Modifier
@@ -501,54 +691,18 @@ fun SettingsStep(
                     .padding(16.dp)
             ) {
                 Text(
-                    text = "第一周周一的日期",
+                    text = "请设置第一周周一的日期",
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = firstWeekMonday?.format(DateTimeFormatter.ISO_LOCAL_DATE) ?: "未设置",
+                    text = firstWeekMonday?.format(DateTimeFormatter.ISO_LOCAL_DATE) ?: "点击设置",
                     fontSize = 14.sp,
                     color = if (firstWeekMonday != null)
                         MaterialTheme.colorScheme.primary
                     else
                         MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        // 学期代码输入框
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 8.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-            ) {
-                Text(
-                    text = "学期代码",
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = planCode,
-                    onValueChange = onPlanCodeChange,
-                    modifier = Modifier.fillMaxWidth(),
-                    label = { Text("学期代码") },
-                    placeholder = { Text("留空则不传递 planCode 参数") },
-                    singleLine = true,
-                    textStyle = LocalTextStyle.current.copy(fontSize = 14.sp)
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = "提示：用于指定学期，如 2025-2026-1-1 不懂别填",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
         }
@@ -596,9 +750,9 @@ fun DatePickerDialog(
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 // 简化的日期选择器 - 使用三个下拉框
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -616,7 +770,7 @@ fun DatePickerDialog(
                             modifier = Modifier.width(100.dp).menuAnchor(MenuAnchorType.PrimaryNotEditable)
                         )
                     }
-                    
+
                     // 月份选择
                     var monthExpanded by remember { mutableStateOf(false) }
                     ExposedDropdownMenuBox(
@@ -654,7 +808,7 @@ fun DatePickerDialog(
                             }
                         }
                     }
-                    
+
                     // 日选择
                     var dayExpanded by remember { mutableStateOf(false) }
                     ExposedDropdownMenuBox(
@@ -691,9 +845,9 @@ fun DatePickerDialog(
                         }
                     }
                 }
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -702,7 +856,7 @@ fun DatePickerDialog(
                         Text("取消")
                     }
                     Spacer(modifier = Modifier.width(8.dp))
-                    Button(onClick = { 
+                    Button(onClick = {
                         try {
                             val date = LocalDate.of(year, month, day)
                             onDateSelected(date)
@@ -731,20 +885,20 @@ fun ConfirmStep(
     onCoursesFetched: (String) -> Unit
 ) {
     var showCookieDialog by remember { mutableStateOf(false) }
-    var showResultDialog by remember { mutableStateOf(false) }
-    var jsonResult by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    
+    var showCourseListDialog by remember { mutableStateOf(false) }
+
     // 日历导出相关
     var showExportDialog by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
     var exportMessage by remember { mutableStateOf<String?>(null) }
     var exportSuccess by remember { mutableStateOf(false) }
-    
+
     val context = LocalContext.current
     val calendarProvider = remember { ScUAutoCalendarProvider(context) }
-    
+    val coroutineScope = rememberCoroutineScope()
+
     // 请求日历权限
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
@@ -787,15 +941,15 @@ fun ConfirmStep(
             }
             return
         }
-        
+
         Text(
             text = "确认",
             fontSize = 24.sp,
             fontWeight = FontWeight.Bold
         )
-        
+
         Spacer(modifier = Modifier.height(24.dp))
-        
+
         // 登录状态卡片
         Card(
             modifier = Modifier
@@ -837,7 +991,7 @@ fun ConfirmStep(
                 }
             }
         }
-        
+
         // 第一周周一日期卡片
         Card(
             modifier = Modifier
@@ -857,43 +1011,43 @@ fun ConfirmStep(
                 Text(
                     text = firstWeekMonday?.format(DateTimeFormatter.ISO_LOCAL_DATE) ?: "未设置",
                     fontSize = 14.sp,
-                    color = if (firstWeekMonday != null) 
-                        MaterialTheme.colorScheme.onSurface 
-                    else 
+                    color = if (firstWeekMonday != null)
+                        MaterialTheme.colorScheme.onSurface
+                    else
                         MaterialTheme.colorScheme.error
                 )
             }
         }
-        
-        if (cookies != null) {
-            Spacer(modifier = Modifier.height(16.dp))
-            
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 8.dp),
-                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp)
-                ) {
-                    Text(
-                        text = "Cookie 信息",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Text(
-                        text = "Cookie 长度：${cookies.length} 字符",
-                        fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-        }
-        
+
+//        if (cookies != null) {
+//            Spacer(modifier = Modifier.height(16.dp))
+//
+//            Card(
+//                modifier = Modifier
+//                    .fillMaxWidth()
+//                    .padding(vertical = 8.dp),
+//                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+//            ) {
+//                Column(
+//                    modifier = Modifier.padding(16.dp)
+//                ) {
+//                    Text(
+//                        text = "Cookie 信息",
+//                        fontSize = 18.sp,
+//                        fontWeight = FontWeight.Bold
+//                    )
+//                    Spacer(modifier = Modifier.height(8.dp))
+//                    Text(
+//                        text = "Cookie 长度：${cookies.length} 字符",
+//                        fontSize = 14.sp,
+//                        color = MaterialTheme.colorScheme.onSurfaceVariant
+//                    )
+//                }
+//            }
+//        }
+
         Spacer(modifier = Modifier.height(24.dp))
-        
+
         if (errorMessage != null) {
             Card(
                 modifier = Modifier
@@ -912,7 +1066,7 @@ fun ConfirmStep(
             }
             Spacer(modifier = Modifier.height(8.dp))
         }
-        
+
         Button(
             onClick = {
                 if (cookies != null) {
@@ -922,10 +1076,11 @@ fun ConfirmStep(
                         cookies,
                         planCode,
                         { result ->
-                            jsonResult = result
                             onCoursesFetched(result)
-                            showResultDialog = true
                             isLoading = false
+                            coroutineScope.launch {
+                                Toast.makeText(context, "解析课程成功！", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         { error ->
                             errorMessage = error
@@ -945,16 +1100,18 @@ fun ConfirmStep(
             }
             Text(if (isLoading) "请求中..." else "开始解析课程表")
         }
-        
+
         // 导出到日历按钮
         if (courses.isNotEmpty()) {
             Spacer(modifier = Modifier.height(16.dp))
-            
+
+            // 课程列表卡片 - 点击显示详情
             Card(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(vertical = 8.dp),
-                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp)
+                elevation = CardDefaults.cardElevation(defaultElevation = 4.dp),
+                onClick = { showCourseListDialog = true }
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp)
@@ -966,15 +1123,15 @@ fun ConfirmStep(
                     )
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = "点击下方按钮导出到系统日历",
+                        text = "点击查看课程详情",
                         fontSize = 14.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = MaterialTheme.colorScheme.primary
                     )
                 }
             }
-            
+
             Spacer(modifier = Modifier.height(8.dp))
-            
+
             Button(
                 onClick = {
                     if (firstWeekMonday == null) {
@@ -990,7 +1147,7 @@ fun ConfirmStep(
                         context,
                         Manifest.permission.WRITE_CALENDAR
                     )
-                    
+
                     if (readPermission == PackageManager.PERMISSION_GRANTED &&
                         writePermission == PackageManager.PERMISSION_GRANTED
                     ) {
@@ -1026,7 +1183,7 @@ fun ConfirmStep(
                 }
             }
         }
-        
+
         // Cookie 详情对话框
         if (showCookieDialog && cookies != null) {
             CookieDetailDialog(
@@ -1034,15 +1191,15 @@ fun ConfirmStep(
                 onDismiss = { showCookieDialog = false }
             )
         }
-        
-        // JSON 结果对话框
-        if (showResultDialog && jsonResult != null) {
-            JsonResultDialog(
-                jsonContent = jsonResult!!,
-                onDismiss = { showResultDialog = false }
+
+        // 课程列表对话框
+        if (showCourseListDialog && courses.isNotEmpty()) {
+            CourseListDialog(
+                courses = courses,
+                onDismiss = { showCourseListDialog = false }
             )
         }
-        
+
         // 导出结果对话框
         if (showExportDialog) {
             ExportResultDialog(
@@ -1062,7 +1219,7 @@ fun CookieDetailDialog(
 ) {
     var showCopiedMessage by remember { mutableStateOf(false) }
     val context = LocalContext.current
-    
+
     Dialog(onDismissRequest = onDismiss) {
         Card(
             modifier = Modifier
@@ -1080,9 +1237,9 @@ fun CookieDetailDialog(
                     fontSize = 18.sp,
                     fontWeight = FontWeight.Bold
                 )
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 // Cookie 内容（可滚动）
                 Box(
                     modifier = Modifier
@@ -1101,9 +1258,9 @@ fun CookieDetailDialog(
                         modifier = Modifier.verticalScroll(rememberScrollState())
                     )
                 }
-                
+
                 Spacer(modifier = Modifier.height(16.dp))
-                
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.End
@@ -1122,7 +1279,7 @@ fun CookieDetailDialog(
                         Text("复制")
                     }
                 }
-                
+
                 if (showCopiedMessage) {
                     Spacer(modifier = Modifier.height(8.dp))
                     Text(
@@ -1136,91 +1293,91 @@ fun CookieDetailDialog(
     }
 }
 
-// JSON 结果对话框
-@Composable
-fun JsonResultDialog(
-    jsonContent: String,
-    onDismiss: () -> Unit
-) {
-    var showCopiedMessage by remember { mutableStateOf(false) }
-    val context = LocalContext.current
-    
-    Dialog(onDismissRequest = onDismiss) {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(16.dp),
-            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "课程表 JSON 数据",
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                    IconButton(onClick = {
-                        // 复制到剪贴板
-                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = ClipData.newPlainText("CourseJSON", jsonContent)
-                        clipboard.setPrimaryClip(clip)
-                        showCopiedMessage = true
-                    }) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy JSON")
-                    }
-                }
-                
-                Spacer(modifier = Modifier.height(16.dp))
-                
-                // JSON 内容（可滚动）
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp)
-                        .background(
-                            Color.LightGray.copy(alpha = 0.3f),
-                            MaterialTheme.shapes.small
-                        )
-                        .padding(8.dp)
-                ) {
-                    Text(
-                        text = jsonContent,
-                        fontSize = 12.sp,
-                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                        modifier = Modifier.verticalScroll(rememberScrollState())
-                    )
-                }
-                
-                Spacer(modifier = Modifier.height(16.dp))
-                
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
-                ) {
-                    if (showCopiedMessage) {
-                        Text(
-                            text = "✓ 已复制",
-                            fontSize = 14.sp,
-                            color = Color.Green,
-                            modifier = Modifier.padding(end = 8.dp)
-                        )
-                    }
-                    Button(onClick = onDismiss) {
-                        Text("关闭")
-                    }
-                }
-            }
-        }
-    }
-}
+//// JSON 结果对话框
+//@Composable
+//fun JsonResultDialog(
+//    jsonContent: String,
+//    onDismiss: () -> Unit
+//) {
+//    var showCopiedMessage by remember { mutableStateOf(false) }
+//    val context = LocalContext.current
+//
+//    Dialog(onDismissRequest = onDismiss) {
+//        Card(
+//            modifier = Modifier
+//                .fillMaxWidth()
+//                .padding(16.dp),
+//            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+//        ) {
+//            Column(
+//                modifier = Modifier
+//                    .fillMaxWidth()
+//                    .padding(16.dp)
+//            ) {
+//                Row(
+//                    modifier = Modifier.fillMaxWidth(),
+//                    horizontalArrangement = Arrangement.SpaceBetween,
+//                    verticalAlignment = Alignment.CenterVertically
+//                ) {
+//                    Text(
+//                        text = "课程表 JSON 数据",
+//                        fontSize = 18.sp,
+//                        fontWeight = FontWeight.Bold
+//                    )
+//                    IconButton(onClick = {
+//                        // 复制到剪贴板
+//                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+//                        val clip = ClipData.newPlainText("CourseJSON", jsonContent)
+//                        clipboard.setPrimaryClip(clip)
+//                        showCopiedMessage = true
+//                    }) {
+//                        Icon(Icons.Default.ContentCopy, contentDescription = "Copy JSON")
+//                    }
+//                }
+//
+//                Spacer(modifier = Modifier.height(16.dp))
+//
+//                // JSON 内容（可滚动）
+//                Box(
+//                    modifier = Modifier
+//                        .fillMaxWidth()
+//                        .height(300.dp)
+//                        .background(
+//                            Color.LightGray.copy(alpha = 0.3f),
+//                            MaterialTheme.shapes.small
+//                        )
+//                        .padding(8.dp)
+//                ) {
+//                    Text(
+//                        text = jsonContent,
+//                        fontSize = 12.sp,
+//                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+//                        modifier = Modifier.verticalScroll(rememberScrollState())
+//                    )
+//                }
+//
+//                Spacer(modifier = Modifier.height(16.dp))
+//
+//                Row(
+//                    modifier = Modifier.fillMaxWidth(),
+//                    horizontalArrangement = Arrangement.End
+//                ) {
+//                    if (showCopiedMessage) {
+//                        Text(
+//                            text = "✓ 已复制",
+//                            fontSize = 14.sp,
+//                            color = Color.Green,
+//                            modifier = Modifier.padding(end = 8.dp)
+//                        )
+//                    }
+//                    Button(onClick = onDismiss) {
+//                        Text("关闭")
+//                    }
+//                }
+//            }
+//        }
+//    }
+//}
 
 // 导出结果对话框
 @Composable
@@ -1279,6 +1436,211 @@ fun ExportResultDialog(
     }
 }
 
+// 课程列表对话框
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun CourseListDialog(
+    courses: List<Course>,
+    onDismiss: () -> Unit
+) {
+    // 按课程号排序
+    val sortedCourses = remember(courses) {
+        courses.sortedBy { it.courseId }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,  // 🚨 关键：禁用平台默认宽度限制
+        )
+    ) {
+        Card(
+            modifier = Modifier
+                .fillMaxHeight(0.9f)
+                .fillMaxWidth(0.9f)
+                .padding(0.dp),
+            elevation = CardDefaults.cardElevation(defaultElevation = 8.dp)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(16.dp)
+            ) {
+                // 标题栏 - 带返回按钮
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+//                        IconButton(onClick = onDismiss) {
+//                            Icon(
+//                                Icons.AutoMirrored.Filled.ArrowBack,
+//                                contentDescription = "返回",
+//                                tint = MaterialTheme.colorScheme.onSurface
+//                            )
+//                        }
+                        Text(
+                            text = "课程列表（共 ${sortedCourses.size     } 门）",
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    // 右上角关闭按钮
+                    IconButton(onClick = onDismiss) {
+                        Icon(
+                            Icons.Filled.Close,
+                            contentDescription = "关闭",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(6.dp))
+
+                // 表头
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(
+                            MaterialTheme.colorScheme.primaryContainer,
+                            MaterialTheme.shapes.small
+                        )
+                        .padding(8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "课程号",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "课程名",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1.5f)
+                    )
+                    Text(
+                        text = "地点",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Text(
+                        text = "时间",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1.2f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                // 课程列表（可滚动）
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    sortedCourses.forEachIndexed { index, course ->
+                        Column {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 8.dp),
+                                horizontalArrangement = Arrangement.Start  // 改为从左开始排列
+                            ) {
+                                Text(
+                                    text = course.courseId,
+                                    fontSize = 10.sp,  // 调大一点，更易读
+                                    modifier = Modifier.widthIn(max = 60.dp),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))  // 增加间距
+
+                                Text(
+                                    text = course.name,
+                                    fontSize = 12.sp,  // 名称最重要，字体调大
+                                    modifier = Modifier.weight(1.2f),  // 名称列用权重占剩余空间（避免过长挤压）
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Text(
+                                    text = course.location.toString(),
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.widthIn(max = 80.dp),  // 固定宽度范围
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+
+                                Spacer(modifier = Modifier.width(12.dp))
+
+                                Text(
+                                    text = "${course.weekDescription} / 星期${getWeekdayChinese(course.weekday)} / ${course.sections[0]}-${course.sections.last()}节",
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.weight(0.9f),  // 时间信息用较小权重
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (index < sortedCourses.lastIndex) {
+                                HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                            }
+                        }
+                    }
+                }
+
+//                // 底部统计信息
+//                Spacer(modifier = Modifier.height(8.dp))
+//                Row(
+//                    modifier = Modifier.fillMaxWidth(),
+//                    horizontalArrangement = Arrangement.SpaceBetween,
+//                    verticalAlignment = Alignment.CenterVertically
+//                ) {
+//                    Text(
+//                        text = "共 ${sortedCourses.size} 门课程",
+//                        fontSize = 14.sp,
+//                        fontWeight = FontWeight.Medium,
+//                        color = MaterialTheme.colorScheme.primary
+//                    )
+//                    Button(onClick = onDismiss) {
+//                        Icon(
+//                            Icons.AutoMirrored.Filled.ArrowBack,
+//                            contentDescription = null,
+//                            modifier = Modifier.size(18.dp)
+//                        )
+//                        Spacer(modifier = Modifier.width(4.dp))
+//                        Text("返回")
+//                    }
+//                }
+            }
+        }
+    }
+}
+
+// 将星期数字转换为中文
+private fun getWeekdayChinese(weekday: Int): String {
+    return when (weekday) {
+        1 -> "一"
+        2 -> "二"
+        3 -> "三"
+        4 -> "四"
+        5 -> "五"
+        6 -> "六"
+        7 -> "日"
+        else -> "?"
+    }
+}
+
 // 导出到日历的辅助函数
 private fun exportToCalendar(
     calendarProvider: ScUAutoCalendarProvider,
@@ -1315,6 +1677,61 @@ private fun exportToCalendar(
     } else {
         onResult(false, "导出失败，未能添加任何事件")
     }
+}
+
+// 获取学期列表的函数
+fun fetchSemesterList(
+    cookies: String,
+    onSuccess: (List<Semester>) -> Unit,
+    onError: (String) -> Unit
+) {
+    val client = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .build()
+
+    val request = Request.Builder()
+        .url(SEMESTER_URL)
+        .get()
+        .addHeader("Cookie", cookies)
+        .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36")
+        .build()
+
+    client.newCall(request).enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            onError("请求失败：${e.message}")
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            response.use { resp ->
+                if (!resp.isSuccessful) {
+                    onError("请求失败：HTTP ${resp.code}")
+                    return
+                }
+
+                val responseBody = resp.body?.string()
+                if (responseBody?.contains("欢迎登录四川大学教务管理系统") == true) {
+                    onError("请重新登陆")
+                    return
+                }
+
+                if (responseBody != null) {
+                    try {
+                        val semesters = SemesterHtmlParser.parse(responseBody)
+                        if (semesters.isNotEmpty()) {
+                            onSuccess(semesters)
+                        } else {
+                            onError("未找到学期选项，请检查页面结构是否变化")
+                        }
+                    } catch (e: Exception) {
+                        onError("解析失败：${e.message}")
+                    }
+                } else {
+                    onError("响应体为空")
+                }
+            }
+        }
+    })
 }
 
 // 获取课程数据的函数（使用 POST 方法）
